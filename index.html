@@ -119,6 +119,33 @@ tbody tr:hover{background:rgba(124,77,255,.08)}
 .top{flex-wrap:wrap}@media (max-width:520px){.top .brand{font-size:1.1rem}.top{gap:6px;padding:8px}}
 .chart{display:grid;gap:6px}.chart>div{display:grid;grid-template-columns:110px 1fr 90px;gap:8px;align-items:center;font-size:.85rem}
 .top{background:color-mix(in srgb,var(--bg) 88%,transparent)}.tabsbar{background:color-mix(in srgb,var(--bg2) 96%,transparent)}
+button,.btn,.cell{touch-action:manipulation}
+.picker button.paper{background:var(--cyan);color:#04202a}
+.stopplay{min-height:64px;font:700 1.7rem var(--display);color:#fff;border-color:transparent}.stopplay.stop{background:var(--bad)}.stopplay.play{background:#12924c}
+.bingo-wrap{position:sticky;bottom:8px;z-index:8}
+#printarea{display:none}
+@media print{body{background:#fff!important}body>*:not(#printarea){display:none!important}#printarea{display:grid;grid-template-columns:1fr 1fr;gap:10mm;color:#000}.pcard{break-inside:avoid;border:2px solid #000;border-radius:8px;padding:4mm}.pcard:nth-child(4n){break-after:page}.ptitle{font-weight:800;text-align:center;margin-bottom:2mm}.pgrid{display:grid;grid-template-columns:repeat(5,1fr);text-align:center}.pgrid>*{border:1px solid #000;padding:4mm 0;font-size:16pt;font-weight:700}.pgrid>span:nth-of-type(13){font-size:10pt}}
+@media (max-width:760px){
+  input,select,textarea{font-size:16px}
+  .btn.sm{min-height:42px;padding:8px 14px;font-size:.9rem}.nav button{min-height:44px}.tabsbar button{min-height:52px}
+  main{padding:12px 10px 96px}.card{padding:12px}
+  .top,.tabsbar{backdrop-filter:none}
+  .bingo-wrap{bottom:calc(66px + env(safe-area-inset-bottom))}
+  .drawcol .ball{width:96px;height:96px;margin:2px auto}.drawcol .ball b{font-size:2.3rem}.drawcol .mini{width:36px;height:36px}
+  .board{gap:2px;grid-template-columns:14px repeat(15,1fr);font-size:.62rem}.board i{height:19px}
+  .modal-bg.full{padding:0}.modal-bg.full .modal{max-width:none;height:100%;max-height:100%;border-radius:0;display:flex;flex-direction:column;padding:12px}
+  .modal-bg.full .modal>div{display:flex;flex-direction:column;flex:1;min-height:0}
+  .modal-bg.full .picker{flex:1;max-height:none;min-height:150px;grid-template-columns:repeat(auto-fill,minmax(52px,1fr))}.modal-bg.full .picker button{min-height:46px}
+}
+@media (max-width:520px){
+  .top{padding:6px 8px;gap:5px;flex-wrap:nowrap}.top .brand{font-size:1rem!important;overflow:hidden;text-overflow:ellipsis;min-width:0}.top .sp{flex:1 0 0}
+  .top .chip{padding:4px 8px;font-size:.82rem}.top .lang{width:80px;padding:4px}.top .icon-btn{width:38px;height:38px;flex:none}.top .icon-btn[title]:last-child:not(:has(.badge)){display:none}
+  #hostchip{overflow:hidden;text-overflow:ellipsis}
+  .gamehead{padding:8px 10px;margin-bottom:0}.gamehead h1{font-size:1.25rem}.gamehead .muted{font-size:.72rem}.gamehead .chip{padding:2px 7px;font-size:.74rem}.gamehead .row{gap:4px;margin-top:4px!important}
+  .drawcol{display:grid;grid-template-columns:auto 1fr;column-gap:8px;align-items:center;padding:8px;margin-bottom:0}
+  .drawcol>h2,.drawcol>.board,.drawcol>p{grid-column:1/-1}.drawcol .ball{grid-row:span 3;width:84px;height:84px}.drawcol .recent{margin:2px 0}.drawcol .mini{width:32px;height:32px;font-size:.9rem}.drawcol>.board{margin-top:6px!important}
+  .stage3{gap:8px;margin-top:8px!important}
+}
 </style>
 </head>
 <body>
@@ -222,7 +249,6 @@ service cloud.firestore {
     match /transactions/{t} {
       allow read: if staff(resource.data) || (active() && mine(resource.data));
       allow create: if isOwner() || agentOwns(request.resource.data);
-      allow update, delete: if false;
     }
 
     // ---------- deposits ----------
@@ -295,7 +321,10 @@ service cloud.firestore {
       allow create: if myRequest()
           && request.resource.data.type in ['join', 'leave']
           && roomData(request.resource.data.roomId).get('agentId', '') == request.resource.data.agentId;
-      allow update: if staffUpdate();
+      allow update: if staffUpdate()
+          // a buyer may withdraw their own request while it is still waiting
+          || (active() && mine(resource.data) && resource.data.status == 'pending'
+              && request.resource.data.status == 'cancelled' && onlyChanges(['status']));
     }
     // bingo claims (validated by the host, never trusted from the browser)
     match /claims/{c} {
@@ -315,11 +344,23 @@ service cloud.firestore {
       allow delete: if staff(resource.data);
     }
 
+    // where players send money: one per house
+    match /payInfo/{h} {
+      allow get: if active() && (isOwner() || (isAgent() && h == request.auth.uid)
+          || h == (me().get('agentId', '') == '' ? 'owner' : me().get('agentId', '')));
+      allow write: if (isOwner() || (isAgent() && h == request.auth.uid))
+          && request.resource.data.text is string && request.resource.data.text.size() <= 300;
+    }
+
+    // the owner can read and erase any record (needed by Settings > Erase data)
+    match /{document=**} {
+      allow read, delete: if isOwner();
+    }
+
     // ---------- audit ----------
     match /auditLogs/{a} {
       allow read: if isOwner();
       allow create: if (isOwner() || isAgent()) && request.resource.data.adminId == request.auth.uid;
-      allow update, delete: if false;
     }
   }
 }
@@ -375,7 +416,7 @@ const friendly = (e) => {
 const fail = (e) => { console.error(e); toast(friendly(e), 'err'); };
 function modal(title, content, opts = {}) {
   const close = () => bg.remove();
-  const bg = h('div', { class: 'modal-bg', onclick: (e) => { if (e.target === bg && !opts.sticky) close(); } }, h('div', { class: 'modal' + (opts.wide ? ' wide' : '') }, h('h2', {}, title), content));
+  const bg = h('div', { class: 'modal-bg' + (opts.full ? ' full' : ''), onclick: (e) => { if (e.target === bg && !opts.sticky) close(); } }, h('div', { class: 'modal' + (opts.wide ? ' wide' : '') }, h('h2', {}, title), content));
   document.body.append(bg); const f = bg.querySelector('input,select'); if (f && !opts.noFocus) f.focus(); return close;
 }
 const field = (label, input) => h('div', {}, h('label', {}, label), input);
@@ -409,6 +450,9 @@ function langSelect(after) {
 // room / request status labels
 Object.assign(I18N.am, { waiting: 'በመጠባበቅ ላይ', active: 'በመካሄድ ላይ', paused: 'ቆሟል', completed: 'አልቋል', closed: 'ተዘግቷል', pending: 'በመጠባበቅ ላይ', approved: 'ጸድቋል', rejected: 'ውድቅ', refunded: 'ተመልሷል' });
 Object.assign(I18N.om, { waiting: 'eegaa jira', active: 'itti fufa', paused: 'dhaabbate', completed: 'xumurame', closed: 'cufame', pending: 'eegaa jira', approved: 'mirkanaa’e', rejected: 'kufaa', refunded: 'deebi’e' });
+
+Object.assign(I18N.am, { 'Send your payment to:': 'ክፍያዎን ወደዚህ ይላኩ፦', 'The host did not answer, so nothing was bought or changed. Try again.': 'አስተናጋጁ አልመለሰም፤ ምንም አልተገዛም። እንደገና ይሞክሩ።', 'Request expired. Please try again.': 'ጥያቄው ጊዜው አልፏል። እንደገና ይሞክሩ።', 'Could not process the request. Please try again.': 'ጥያቄውን ማስተናገድ አልተቻለም። እንደገና ይሞክሩ።' });
+Object.assign(I18N.om, { 'Send your payment to:': 'Kaffaltii keessan gara kanaatti ergaa:', 'The host did not answer, so nothing was bought or changed. Try again.': 'Keessummeessaan deebii hin kennine; waanti bitame hin jiru. Irra deebi’ii yaali.', 'Request expired. Please try again.': 'Yeroon gaaffichaa darbeera. Irra deebi’ii yaali.', 'Could not process the request. Please try again.': 'Gaaffii kee raawwachuu hin dandeenye. Irra deebi’ii yaali.' });
 // ---------- randomness + Bingo logic ----------
 function randInt(max) { const lim = Math.floor(0x100000000 / max) * max; const a = new Uint32Array(1); let x; do { crypto.getRandomValues(a); x = a[0]; } while (x >= lim); return x % max; }
 function shuffle(arr) { for (let i = arr.length - 1; i > 0; i--) { const j = randInt(i + 1); [arr[i], arr[j]] = [arr[j], arr[i]]; } return arr; }
@@ -481,7 +525,9 @@ if (String(FIREBASE_CONFIG.apiKey).startsWith('PASTE')) {
   $app.replaceChildren(h('main', {}, h('div', { class: 'card' }, h('h1', {}, 'Bingo Arena setup'), h('p', {}, 'Paste your Firebase web config into FIREBASE_CONFIG, publish firestore.rules, then reload.'))));
   throw new Error('Firebase not configured yet');
 }
-const app = initializeApp(FIREBASE_CONFIG);
+// two entrances: players use the normal address, owner and agents add ?admin. Each keeps its own login.
+const STAFF_DOOR = new URLSearchParams(location.search).has('admin');
+const app = initializeApp(FIREBASE_CONFIG, STAFF_DOOR ? 'staff' : undefined);
 const auth = getAuth(app);
 const db = getFirestore(app);
 
@@ -560,13 +606,13 @@ async function loadLinkTheme() {
 const toEmail = (v) => { v = clean(v, 120).toLowerCase(); return v.includes('@') ? v : `${v}@bingo.app`; };
 const validUsername = (u) => /^[a-z0-9_.]{3,20}$/.test(u);
 const newWallet = (agentId) => ({ agentId, balance: 0, totalDeposited: 0, totalSpent: 0, totalWon: 0, updatedAt: serverTimestamp() });
-function teardownAll() { clearViewSubs(); S.globalSubs.forEach((u) => { try { u(); } catch { /* ignore */ } }); S.globalSubs = []; stopHost(); S.user = null; S.wallet = null; S.notifs = []; S.notifsLoaded = false; S.walletCbs = []; S.pendingDeposits = 0; }
+function teardownAll() { clearViewSubs(); S.globalSubs.forEach((u) => { try { u(); } catch { /* ignore */ } }); S.globalSubs = []; stopHost(); S.user = null; S.wallet = null; S.notifs = []; S.notifsLoaded = false; S.walletCbs = []; S.pendingDeposits = 0; S.pendingWithdrawals = 0; }
 async function doLogout() { teardownAll(); await signOut(auth); }
 S.walletCbs = [];
 
 onAuthStateChanged(auth, async (u) => {
   if (S.booting) return;
-  if (!u) { teardownAll(); renderAuth(); return; }
+  if (!u) { teardownAll(); const msg = S.turnedAway; S.turnedAway = ''; renderAuth('login', msg); return; }
   try { await startSession(u); } catch (e) { console.error(e); renderAuth('login', friendly(e)); }
 });
 
@@ -578,6 +624,11 @@ async function startSession(u) {
     snap = await getDoc(P('users/' + u.uid));
   }
   S.user = { id: u.uid, ...snap.data() };
+  // the wrong kind of account is turned away at the wrong door
+  if (isStaff() !== STAFF_DOOR && S.user.status === 'active') {
+    const msg = STAFF_DOOR ? 'This entrance is only for the owner and agents.' : 'Owner and agent accounts log in at this address with ?admin added.';
+    S.user = null; await signOut(auth); S.turnedAway = msg; return;
+  }
   if (S.user.status !== 'active') { renderSuspended(); return; }
   const ws = await getDoc(P('wallets/' + u.uid));
   if (!ws.exists()) await setDoc(P('wallets/' + u.uid), newWallet(S.user.role === 'player' ? S.user.agentId || '' : myAgentId()));
@@ -601,6 +652,7 @@ function renderSuspended() {
 }
 
 async function renderAuth(mode = 'login', msg) {
+  if (STAFF_DOOR) mode = 'login';
   const un = h('input', { placeholder: t('Username'), autocomplete: 'username', autocapitalize: 'none', maxlength: 120 });
   const pw = h('input', { type: 'password', placeholder: t('Password'), autocomplete: mode === 'login' ? 'current-password' : 'new-password' });
   const pw2 = h('input', { type: 'password', placeholder: t('Repeat password'), autocomplete: 'new-password' });
@@ -622,13 +674,14 @@ async function renderAuth(mode = 'login', msg) {
   });
   btn.onclick = go; [pw, pw2, code].forEach((x) => x.addEventListener('keydown', (e) => { if (e.key === 'Enter') go(); }));
   const holder = h('div', {});
-  $app.replaceChildren(h('div', { class: 'login' }, h('div', { style: 'text-align:right' }, langSelect(() => renderAuth(mode))), h('div', { class: 'hero' }, h('div', { class: 'balls' }, '🎱🎟️🏆'), brandMark('big'), h('p', { class: 'muted' }, t('Play live multiplayer Bingo with virtual coins'))),
+  $app.replaceChildren(h('div', { class: 'login' }, h('div', { style: 'text-align:right' }, langSelect(() => renderAuth(mode))), h('div', { class: 'hero' }, h('div', { class: 'balls' }, '🎱🎟️🏆'), brandMark('big'), h('p', { class: 'muted' }, STAFF_DOOR ? 'Owner and agent login' : t('Play live multiplayer Bingo with virtual coins'))),
     msg ? h('div', { class: 'err-box' }, msg) : null, holder,
-    h('div', { class: 'card' }, h('div', { class: 'seg', style: 'margin-bottom:8px' }, h('button', { class: mode === 'login' ? 'on' : '', onclick: () => renderAuth('login') }, t('Log in')), h('button', { class: mode === 'register' ? 'on' : '', onclick: () => renderAuth('register') }, t('Register'))),
+    h('div', { class: 'card' }, STAFF_DOOR ? null : h('div', { class: 'seg', style: 'margin-bottom:8px' }, h('button', { class: mode === 'login' ? 'on' : '', onclick: () => renderAuth('login') }, t('Log in')), h('button', { class: mode === 'register' ? 'on' : '', onclick: () => renderAuth('register') }, t('Register'))),
       field(t('Username'), un), field(t('Password'), pw), mode === 'register' ? [field(t('Repeat password'), pw2), field(t('Agent code (optional)'), code)] : null, btn)));
   try {
     const st = await getDoc(P('settings/main'));
-    if (!st.exists()) holder.append(h('div', { class: 'card' }, h('b', {}, 'First time setup'), h('p', { class: 'muted small' }, 'No owner account exists yet.'), h('button', { class: 'btn gold block', onclick: renderBootstrap }, 'Create the owner (admin) account')));
+    if (!st.exists() && !STAFF_DOOR) holder.append(h('div', { class: 'info-box' }, 'Setting up? Open this address with ?admin at the end.'));
+    else if (!st.exists()) holder.append(h('div', { class: 'card' }, h('b', {}, 'First time setup'), h('p', { class: 'muted small' }, 'No owner account exists yet.'), h('button', { class: 'btn gold block', onclick: renderBootstrap }, 'Create the owner (admin) account')));
   } catch (e) { holder.append(h('div', { class: 'err-box' }, 'Cannot reach the database: ' + friendly(e))); }
 }
 function renderBootstrap() {
@@ -653,9 +706,10 @@ function renderBootstrap() {
 // SHELL
 // ====================================================================
 const PLAYER_NAV = [['home', 'Home', '🏠'], ['play', 'Play', '🎱'], ['cartelas', 'My Cartelas', '🎟️'], ['wallet', 'Wallet', '🪙'], ['history', 'History', '📜'], ['profile', 'Profile', '👤']];
-const OWNER_NAV = [['overview', 'Overview'], ['players', 'Players'], ['agents', 'Agents'], ['deposits', 'Deposits'], ['bingo', 'Bingo'], ['finance', 'Finance'], ['theme', 'Branding'], ['settings', 'Settings'], ['audit', 'Audit log']];
-const AGENT_NAV = [['overview', 'Overview'], ['players', 'Players'], ['deposits', 'Deposits'], ['bingo', 'Bingo'], ['finance', 'Finance'], ['theme', 'Branding'], ['profile', 'Profile']];
+const OWNER_NAV = [['overview', 'Overview'], ['players', 'Players'], ['agents', 'Agents'], ['deposits', 'Deposits'], ['withdrawals', 'Withdrawals'], ['bingo', 'Bingo'], ['finance', 'Finance'], ['theme', 'Branding'], ['settings', 'Settings'], ['audit', 'Audit log'], ['profile', 'Profile']];
+const AGENT_NAV = [['overview', 'Overview'], ['players', 'Players'], ['deposits', 'Deposits'], ['withdrawals', 'Withdrawals'], ['bingo', 'Bingo'], ['finance', 'Finance'], ['theme', 'Branding'], ['profile', 'Profile']];
 const PLAYER_VIEWS = {}; const ADMIN_VIEWS = {};
+const pendingOf = (id) => (id === 'deposits' ? S.pendingDeposits : id === 'withdrawals' ? S.pendingWithdrawals : 0) || 0;
 function go(name, extra) { S.route = { name, ...(extra || {}) }; renderApp(); window.scrollTo(0, 0); }
 function renderApp() {
   clearViewSubs(); const staff = isStaff(); const nav = isOwner() ? OWNER_NAV : isAgent() ? AGENT_NAV : PLAYER_NAV; const cur = S.route.name === 'game' ? (staff ? 'bingo' : 'play') : S.route.name;
@@ -666,7 +720,7 @@ function renderApp() {
     staff ? h('span', { class: 'chip who' }, S.user.username + (isOwner() ? ' · owner' : ' · agent')) : h('span', { class: 'chip who' }, S.user.username),
     staff ? null : langSelect(renderApp), bell,
     staff ? h('button', { class: 'btn sm', onclick: doLogout }, 'Log out') : h('button', { class: 'icon-btn', title: t('Profile'), onclick: () => go('profile') }, '👤'));
-  const navEl = h('div', { class: 'nav' + (staff ? '' : ' playernav') }, nav.map(([id, label]) => h('button', { 'data-nav': id, class: cur === id ? 'on' : '', onclick: () => go(id) }, staff ? label : t(label), id === 'deposits' && S.pendingDeposits ? ` (${S.pendingDeposits})` : '')));
+  const navEl = h('div', { class: 'nav' + (staff ? '' : ' playernav') }, nav.map(([id, label]) => h('button', { 'data-nav': id, class: cur === id ? 'on' : '', onclick: () => go(id) }, staff ? label : t(label), staff && pendingOf(id) ? ` (${pendingOf(id)})` : '')));
   const tabs = staff ? null : h('div', { class: 'tabsbar' }, nav.map(([id, label, ic]) => h('button', { class: cur === id ? 'on' : '', onclick: () => go(id) }, h('span', {}, ic), t(label))));
   const main = h('main', {}); $app.replaceChildren(top, navEl, main, tabs);
   updateHostChip(); main.append(spinner());
@@ -691,8 +745,13 @@ async function sendRequest(type, room, extra) {
   return new Promise((resolve, reject) => {
     let done = false; let un = null;
     const finish = (fn, v) => { if (done) return; done = true; clearTimeout(timer); if (un) un(); fn(v); };
-    const timer = setTimeout(() => finish(reject, new Error(t('The host has not processed your request yet. It stays queued.'))), 25000);
-    un = onSnapshot(P('roomRequests/' + ref.id), (s) => { const d = s.data(); if (d && d.status !== 'pending') finish(d.status === 'accepted' ? resolve : reject, d.status === 'accepted' ? d : new Error(t(d.reason || 'Join was rejected'))); });
+    const nothing = () => finish(reject, new Error(t('The host did not answer, so nothing was bought or changed. Try again.')));
+    // on timeout the request is cancelled; if the host got there first, the cancel fails and we report the real result
+    const timer = setTimeout(async () => {
+      try { await updateDoc(P('roomRequests/' + ref.id), { status: 'cancelled' }); nothing(); }
+      catch { const d = await getData('roomRequests/' + ref.id).catch(() => null); if (d && d.status === 'accepted') finish(resolve, d); else nothing(); }
+    }, 25000);
+    un = onSnapshot(P('roomRequests/' + ref.id), (s) => { const d = s.data(); if (d && d.status !== 'pending' && d.status !== 'cancelled') finish(d.status === 'accepted' ? resolve : reject, d.status === 'accepted' ? d : new Error(t(d.reason || 'Join was rejected'))); });
     if (done) un();
   });
 }
@@ -722,7 +781,7 @@ function buyFlow(roomId) {
   const auto = h('button', { class: 'btn', onclick: () => { const tk = taken(); const free = []; for (let n = 1; n <= CARTELA_COUNT; n++) if (!tk.has(n) && !sel.has(n)) free.push(n); if (free.length) toggle(free[randInt(free.length)]); } }, '🎲 ' + t('Pick for me'));
   const buy = h('button', { class: 'btn gold block', style: 'margin-top:10px' }, t('Buy'));
   let unsub = () => {};
-  const close = modal(t('Choose your cartelas'), h('div', {}, h('div', { class: 'row' }, num1, h('button', { class: 'btn', onclick: add }, t('Add')), auto), grid, info, preview, buy, h('button', { class: 'btn block', style: 'margin-top:8px', onclick: () => { unsub(); close(); } }, t('Cancel'))), { sticky: true, noFocus: true });
+  const close = modal(t('Choose your cartelas'), h('div', {}, h('div', { class: 'row' }, num1, h('button', { class: 'btn', onclick: add }, t('Add')), auto), grid, info, preview, buy, h('button', { class: 'btn block', style: 'margin-top:8px', onclick: () => { unsub(); close(); } }, t('Cancel'))), { sticky: true, noFocus: true, full: true });
   unsub = sub(listen(P('bingoRooms/' + roomId), (s) => { room = s.exists() ? { id: roomId, ...s.data() } : null; paint(); }));
   getData(`participations/${roomId}_${S.user.id}`).then((p) => { owned = p ? (p.cartelaNos || []).length : 0; }).catch(() => {});
   buy.onclick = () => guarded(buy, async () => {
@@ -831,8 +890,10 @@ PLAYER_VIEWS.wallet = async (main) => {
     await addDoc(C('withdrawalRequests'), { userId: S.user.id, username: S.user.username, agentId: S.user.agentId || '', amount: a, notes: clean(wNote.value, 200), status: 'pending', createdAt: serverTimestamp(), reviewedAt: null, reviewedBy: null, rejectionReason: '' }); toast(t('Request sent'), 'ok'); wAmt.value = ''; wNote.value = ''; });
   const drawWd = () => wdBox.replaceChildren(S.settings.withdrawalsEnabled ? h('div', {}, h('p', { class: 'muted small' }, 'Simulation only: this system never pays out real money.'), field(t('Coins'), wAmt), field(t('Notes'), wNote), wBtn, wds.length ? h('table', { style: 'margin-top:12px' }, h('tbody', {}, wds.map((d) => h('tr', {}, h('td', {}, fmtDT(d.createdAt)), h('td', { class: 'num' }, fmt(d.amount)), h('td', {}, statusPill(d.status)))))) : null) : h('p', { class: 'muted' }, '🔒 ' + t('Withdrawals are currently disabled.')));
   sub(listen(query(C('withdrawalRequests'), where('userId', '==', S.user.id)), (s) => { wds = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => tsMs(b.createdAt) - tsMs(a.createdAt)); drawWd(); }));
+  const payBox = h('div', {});
+  getData('payInfo/' + payKey()).then((d) => { if (d && d.text) payBox.replaceChildren(h('div', { class: 'info-box', style: 'white-space:pre-wrap' }, h('b', {}, t('Send your payment to:') + '\n'), d.text)); }).catch(() => {});
   main.replaceChildren(h('h2', {}, t('Wallet')), kp,
-    h('div', { class: 'grid g2' }, h('div', { class: 'card' }, h('h2', {}, t('Request coins')), field(t('Coins requested'), amt), field(t('Payment evidence (photo)'), file), prev, field(t('Transaction reference'), ref), field(t('Notes'), notes), send),
+    h('div', { class: 'grid g2' }, h('div', { class: 'card' }, h('h2', {}, t('Request coins')), payBox, field(t('Coins requested'), amt), field(t('Payment evidence (photo)'), file), prev, field(t('Transaction reference'), ref), field(t('Notes'), notes), send),
       h('div', { class: 'card' }, h('h2', {}, t('Deposit history')), depBox, h('h2', { style: 'margin-top:18px' }, t('Withdrawal')), wdBox)),
     h('div', { class: 'card' }, h('h2', {}, t('Transaction history')), txBox));
 };
@@ -842,7 +903,7 @@ PLAYER_VIEWS.profile = async (main) => {
   btn.onclick = () => guarded(btn, async () => { if (n.value.length < 6) throw new Error('New password must be at least 6 characters'); if (n.value !== n2.value) throw new Error('New passwords do not match'); const u = auth.currentUser;
     try { await reauthenticateWithCredential(u, EmailAuthProvider.credential(u.email, o.value)); } catch { throw new Error('Current password is wrong'); } await updatePassword(u, n.value); toast(t('Password changed'), 'ok'); o.value = n.value = n2.value = ''; });
   main.replaceChildren(h('h2', {}, t('Profile')), h('div', { class: 'grid g2' }, h('div', { class: 'card' }, h('div', { style: 'font-size:3rem' }, '👤'), h('h2', {}, S.user.username), h('p', { class: 'muted' }, S.user.email && !S.user.email.endsWith('@bingo.app') ? S.user.email : ''), h('p', { class: 'small muted' }, 'Member since ' + fmtDT(S.user.createdAt)),
-    h('div', { class: 'grid g2' }, kpi(t('Total spent'), coins(w.totalSpent)), kpi(t('Total won'), coins(w.totalWon))), h('button', { class: 'btn block', style: 'margin-top:14px', onclick: doLogout }, t('Log out'))),
+    isStaff() ? null : h('div', { class: 'grid g2' }, kpi(t('Total spent'), coins(w.totalSpent)), kpi(t('Total won'), coins(w.totalWon))), h('button', { class: 'btn block', style: 'margin-top:14px', onclick: doLogout }, t('Log out'))),
     h('div', { class: 'card' }, h('h2', {}, t('Change password')), field(t('Current password'), o), field(t('New password'), n), field(t('Repeat new password'), n2), btn)));
 };
 // ====================================================================
@@ -880,6 +941,7 @@ function soundButton() {
 // phones only allow speech after a tap: prime it on the first one
 document.addEventListener('pointerdown', () => { try { speechSynthesis.getVoices(); const u = new SpeechSynthesisUtterance(' '); u.volume = 0; speechSynthesis.speak(u); } catch { /* no speech */ } }, { once: true });
 
+const winnerNames = (w) => w.map((x) => (x.paper ? t('Cartela No. {n}', { n: x.cartelaNo }) : x.username + (x.cartelaNo ? ` (#${x.cartelaNo})` : ''))).join(', ');
 function cartelaCard(no, nums, set, pattern, newest) {
   const lines = pattern ? completedLines(nums, set, pattern) : []; const win = new Set(lines.flat());
   const cells = h('div', { class: 'cartela' }); LETTERS.forEach((L) => cells.append(h('div', { class: 'hd ' + L, style: `--bc:var(--c${L})` }, L)));
@@ -891,6 +953,7 @@ PLAYER_VIEWS.game = async (main) => {
   const roomId = S.route.roomId; const uid = S.user.id;
   let room = null, game = null, part = null, claims = [], players = [], carts = {}, prevCount = -1, lastClaimStatus = null;
   const stage = h('div', {}); main.replaceChildren(stage);
+  const caller = isStaff() ? callerPanel(roomId, () => ({ room, game })) : null;
   const cdText = h('b', {}, '—'); const sound = soundButton();
   const claimBtn = h('button', { class: 'btn gold block bingo-btn' }, '🎉 BINGO!');
   let cooldown = 0;
@@ -915,7 +978,7 @@ PLAYER_VIEWS.game = async (main) => {
     if (newest) callNumber(newest);
     const mineNos = part ? nosOf(part).filter((n) => carts[n]) : [];
 
-    const head = h('div', { class: 'card' }, h('div', { class: 'row sb' }, h('div', {}, h('h1', { style: 'margin:0' }, room.roomName), h('div', { class: 'muted small' }, `🎯 ${t(PATTERNS[pattern] || '')} · ${t((PATTERN_DEFS[pattern] || ['', ''])[1])}`)), h('div', { class: 'row' }, sound, statusPill(status))),
+    const head = h('div', { class: 'card gamehead' }, h('div', { class: 'row sb' }, h('div', {}, h('h1', { style: 'margin:0' }, room.roomName), h('div', { class: 'muted small' }, `🎯 ${t(PATTERNS[pattern] || '')} · ${t((PATTERN_DEFS[pattern] || ['', ''])[1])}`)), h('div', { class: 'row' }, sound, statusPill(status))),
       h('div', { class: 'row', style: 'margin-top:10px' }, room.repeat ? h('span', { class: 'chip' }, '🔁 ' + t('Round {n}', { n: room.round || 1 })) : null, h('span', { class: 'chip' }, `👥 ${room.currentPlayers}/${room.maxPlayers}`), h('span', { class: 'chip' }, `🎟️ ${(room.taken || []).length}`), h('span', { class: 'chip' }, `${t('Price')} ${coins(room.entryFee)}`), h('span', { class: 'chip gold' }, `${t('Prize')} ${coins(room.prizePool)}`), h('span', { class: 'chip' }, `⏱ ${room.drawInterval}s`)));
 
     // left: the draw
@@ -931,14 +994,21 @@ PLAYER_VIEWS.game = async (main) => {
     const board = h('div', { class: 'board', style: 'margin-top:12px' }); LETTERS.forEach((L, r) => { board.append(h('i', { class: 'h' }, L)); for (let i = 1; i <= 15; i++) { const n = r * 15 + i; board.append(h('i', { class: (set.has(n) ? 'd ' : '') + L, style: colVar(n) }, String(n))); } });
     left.append(board);
 
-    // right: all of my cartelas, marked automatically
+    // right: all of my cartelas, marked automatically (staff get the caller's controls)
     const right = h('div', {});
+    if (caller) {
+      caller.update(); right.append(caller);
+      if (status === 'waiting') right.append(h('button', { class: 'btn gold block', style: 'margin-bottom:10px', onclick: () => paperModal(roomId) }, '🧾 Paper cartela sales'));
+      if (paperOf(room).length) right.append(h('div', { class: 'info-box' }, `Paper sold: ${[...paperOf(room)].sort((a, b) => a - b).join(', ')}`));
+    }
+    const done = status === 'completed' && game && game.status === 'completed' && (game.winners || []).length;
+    if (done) right.append(h('div', { class: 'winner' }, h('div', { class: 't' }, winnerNames(game.winners))));
     const mayBuy = !isStaff() && status === 'waiting' && (part || room.currentPlayers < room.maxPlayers);
     if (mineNos.length) right.append(h('div', { class: 'cards' }, mineNos.map((n) => cartelaCard(carts[n].no || n, carts[n].numbers, set, pattern, newest))));
     else right.append(h('div', { class: 'card empty' }, part ? spinner() : isStaff() ? `Watching. ${(room.taken || []).length} cartelas sold.` : t('You are watching. Buy a cartela to play.')));
     if (mayBuy) right.append(h('button', { class: 'btn gold block', style: 'margin-top:12px', onclick: () => buyFlow(roomId) }, `${t('Buy cartelas')} · ${coins(room.entryFee)}`));
     if (part && status === 'active') {
-      const myClaim = claims[0]; right.append(claimBtn);
+      const myClaim = claims[0]; right.append(h('div', { class: 'bingo-wrap' }, claimBtn));
       if (myClaim && myClaim.status === 'pending') right.append(h('p', { class: 'muted small', style: 'text-align:center' }, '⏳ ' + t('Claim sent. Waiting for the host to check…')));
       if (myClaim && myClaim.status === 'rejected') right.append(h('p', { class: 'neg small', style: 'text-align:center' }, t('Last claim rejected: {reason}', { reason: myClaim.reason || '' })));
       if (mineNos.some((n) => completedLines(carts[n].numbers, set, pattern).length)) right.append(h('p', { class: 'pos small', style: 'text-align:center' }, '✨ ' + t('Your cartela is complete. Press BINGO now!')));
@@ -952,10 +1022,11 @@ PLAYER_VIEWS.game = async (main) => {
     if (status === 'completed' && game && game.status === 'completed' && !S['seen_' + roomId]) { S['seen_' + roomId] = true; showResult(); }
   }
   function showResult() {
+    if (caller) return;
     const w = game.winners || [];
     if (!w.length) { if (part) { const close = modal(t('Game over'), h('div', {}, h('p', {}, t('Nobody won this round. All entry fees were refunded.')), h('button', { class: 'btn block', onclick: () => close() }, 'OK'))); } return; }
     const me = w.some((x) => x.uid === uid);
-    const close = modal(me ? '🏆 ' + t('YOU WON!') : t('Game over'), h('div', { style: 'text-align:center' }, h('div', { style: 'font-size:3rem' }, me ? '🎉' : '🏁'), h('p', {}, t('Winner: {names}', { names: w.map((x) => x.username + (x.cartelaNo ? ` (#${x.cartelaNo})` : '')).join(', ') })), h('p', {}, t('Prize per winning cartela: {p}', { p: coins(game.prizePerWinner) })), h('button', { class: 'btn primary block', onclick: () => close() }, t('Close'))));
+    const close = modal(me ? '🏆 ' + t('YOU WON!') : t('Game over'), h('div', { style: 'text-align:center' }, h('div', { style: 'font-size:3rem' }, me ? '🎉' : '🏁'), h('p', {}, t('Winner: {names}', { names: winnerNames(w) })), h('p', {}, t('Prize per winning cartela: {p}', { p: coins(game.prizePerWinner) })), h('button', { class: 'btn primary block', onclick: () => close() }, t('Close'))));
   }
   function tick() {
     if (!room) return;
@@ -1007,9 +1078,14 @@ function startHost() {
   HOST.subs.push(listen(hostQuery('claims'), (s) => { HOST.claims = s.docs.map((d) => ({ id: d.id, ...d.data() })).filter(isMyHouse); if (HOST.claims.length) scheduleClaims(); }));
   HOST.subs.push(listen(scoped('bingoGames'), (s) => { HOST.games = {}; s.docs.forEach((d) => { if (isMyHouse(d.data())) HOST.games[d.id] = d.data(); }); updateHostChip(); }));
   HOST.subs.push(listen(scoped('bingoRooms'), (s) => { HOST.rooms = {}; s.docs.forEach((d) => { if (isMyHouse(d.data())) HOST.rooms[d.id] = d.data(); }); sweepRefunds(); sweepRepeats(); }));
-  HOST.subs.push(listen(hostQuery('depositRequests'), (s) => {
-    S.pendingDeposits = s.size; const b = document.querySelector('[data-nav=deposits]'); if (b) b.textContent = 'Deposits' + (s.size ? ` (${s.size})` : '');
-  }));
+  // badges (and a pop-up for new ones) for deposits and withdrawals
+  for (const [path, key, id, label] of [['depositRequests', 'pendingDeposits', 'deposits', 'Deposits'], ['withdrawalRequests', 'pendingWithdrawals', 'withdrawals', 'Withdrawals']]) {
+    let first = true;
+    HOST.subs.push(listen(hostQuery(path), (s) => {
+      if (!first && s.size > (S[key] || 0)) toast(`🔔 New ${id === 'deposits' ? 'deposit' : 'withdrawal'} request`);
+      first = false; S[key] = s.size; const b = document.querySelector(`[data-nav=${id}]`); if (b) b.textContent = label + (s.size ? ` (${s.size})` : '');
+    }));
+  }
   HOST.timer = setInterval(hostTick, 1000); updateHostChip(); keepAwake();
 }
 function once(key, fn) { if (HOST.busy.has(key)) return Promise.resolve(); HOST.busy.add(key); return Promise.resolve().then(fn).catch((e) => console.warn('host', key, e && e.message)).finally(() => HOST.busy.delete(key)); }
@@ -1022,8 +1098,8 @@ function hostTick() {
   }
   for (const [id, room] of Object.entries(HOST.rooms)) {
     if (room.status !== 'waiting' || room.autoStart === false) continue;
-    const ready = room.currentPlayers >= (room.minPlayers || 2);
-    if (room.currentPlayers >= room.maxPlayers || (ready && room.startAt && now >= room.startAt)) once('start_' + id, () => hostStartGame(id));
+    const ready = entriesOf(room) >= (room.minPlayers || 2);
+    if ((ready && room.currentPlayers >= room.maxPlayers) || (ready && (room.taken || []).length >= CARTELA_COUNT) || (ready && room.startAt && now >= room.startAt)) once('start_' + id, () => hostStartGame(id));
   }
   if (HOST.claims.length) scheduleClaims(); // never leave a claim waiting
   updateHostChip();
@@ -1034,7 +1110,7 @@ function roomDocs(cfg, agentId, round) {
   const keep = ['roomName', 'maxPlayers', 'minPlayers', 'maxCartelasPerPlayer', 'entryFee', 'winningPattern', 'drawInterval', 'houseFeePct', 'startDelay', 'repeat'];
   const base = Object.fromEntries(keep.map((k) => [k, cfg[k]]));
   return {
-    room: { ...base, agentId, round, currentPlayers: 0, taken: [], startAt: 0, prizePool: 0, status: 'waiting', autoStart: true, needsRefund: false, createdAt: serverTimestamp(), createdBy: S.user.id },
+    room: { ...base, agentId, round, currentPlayers: 0, taken: [], paper: [], startAt: 0, prizePool: 0, status: 'waiting', autoStart: true, needsRefund: false, createdAt: serverTimestamp(), createdBy: S.user.id },
     game: { agentId, round, roomName: cfg.roomName, status: 'waiting', drawnNumbers: [], drawCount: 0, lastNumber: 0, winners: [], prizePerWinner: 0, houseFee: 0, totalCollected: 0, nextDrawAt: 0, createdAt: serverTimestamp() },
   };
 }
@@ -1055,7 +1131,14 @@ async function hostRepeat(roomId) {
 function sweepRepeats() { for (const [id, r] of Object.entries(HOST.rooms)) if (r.status === 'completed' && r.repeat && !r.nextRoomId && !r.needsRefund) once('repeat_' + id, () => hostRepeat(id)); }
 
 // ---------- buy cartelas / leave ----------
-function hostRequest(id, r) { if (r.status !== 'pending') return; once('req_' + id, () => (r.type === 'leave' ? hostLeave(id) : hostJoin(id))); }
+function hostRequest(id, r) {
+  if (r.status !== 'pending') return;
+  once('req_' + id, async () => {
+    try { await (r.type === 'leave' ? hostLeave(id) : hostJoin(id)); }
+    // never leave a buyer hanging: a failed request is closed, so it cannot go through later by surprise
+    catch (e) { console.warn('request failed', e); await updateDoc(P('roomRequests/' + id), { status: 'rejected', reason: 'Could not process the request. Please try again.', reviewedAt: serverTimestamp() }); }
+  });
+}
 async function hostJoin(reqId) {
   await runTransaction(db, async (tx) => {
     const rq = P('roomRequests/' + reqId); const rs = await tx.get(rq); if (!rs.exists() || rs.data().status !== 'pending') return;
@@ -1063,6 +1146,7 @@ async function hostJoin(reqId) {
     const pRef = P(`bingoRooms/${r.roomId}/players/${r.userId}`); const ps = await tx.get(pRef); const wr = await txWallet(tx, r.userId);
     const rej = (reason) => tx.update(rq, { status: 'rejected', reason, reviewedAt: serverTimestamp() });
     if (!room.exists()) return rej('Room not found'); const rm = room.data();
+    if (tsMs(r.createdAt) && Date.now() - tsMs(r.createdAt) > 180000) return rej('Request expired. Please try again.');
     if ((rm.agentId || '') !== (wr.w.agentId || '')) return rej('This room belongs to another agent');
     if (rm.status !== 'waiting') return rej('The game already started');
     const nos = Array.isArray(r.cartelaNos) ? [...new Set(r.cartelaNos)] : [];
@@ -1078,7 +1162,7 @@ async function hostJoin(reqId) {
     tx.set(pRef, { username: r.username, cartelaNos: all, joinedAt: serverTimestamp() });
     tx.set(P(`participations/${r.roomId}_${r.userId}`), { userId: r.userId, agentId: rm.agentId || '', roomId: r.roomId, roomName: rm.roomName, cartelaNos: all, entryFee: r2(rm.entryFee * all.length), status: 'active', result: '', coins: 0, joinedAt: serverTimestamp() });
     const patch = { currentPlayers: players, taken: allTaken, prizePool: prizeOf(rm, allTaken.length) };
-    if (!rm.startAt && rm.startDelay > 0 && players >= (rm.minPlayers || 2)) patch.startAt = Date.now() + rm.startDelay * 1000;
+    if (!rm.startAt && rm.startDelay > 0 && players + paperOf(rm).length >= (rm.minPlayers || 2)) patch.startAt = Date.now() + rm.startDelay * 1000;
     tx.update(roomRef, patch);
     tx.update(rq, { status: 'accepted', reviewedAt: serverTimestamp() });
   });
@@ -1093,7 +1177,7 @@ async function hostLeave(reqId) {
     const rm = room.data(); const nos = ps.data().cartelaNos || []; const players = Math.max(0, rm.currentPlayers - 1); const taken = (rm.taken || []).filter((n) => !nos.includes(n));
     txApply(tx, wr, r2(rm.entryFee * nos.length), 'refund', { type: 'refund', ref: r.roomId, desc: 'Left room: ' + rm.roomName });
     for (const n of nos) tx.delete(P(`bingoRooms/${r.roomId}/cartelas/${n}`)); tx.delete(pRef); tx.delete(P(`participations/${r.roomId}_${r.userId}`));
-    tx.update(roomRef, { currentPlayers: players, taken, prizePool: prizeOf(rm, taken.length), startAt: players >= (rm.minPlayers || 2) ? rm.startAt || 0 : 0 });
+    tx.update(roomRef, { currentPlayers: players, taken, prizePool: prizeOf(rm, taken.length), startAt: players + paperOf(rm).length >= (rm.minPlayers || 2) ? rm.startAt || 0 : 0 });
     tx.update(rq, { status: 'accepted', reviewedAt: serverTimestamp() });
   });
 }
@@ -1104,7 +1188,7 @@ async function hostStartGame(roomId) {
   const started = await runTransaction(db, async (tx) => {
     const roomRef = P('bingoRooms/' + roomId); const gRef = P('bingoGames/' + roomId); const room = await tx.get(roomRef); const g = await tx.get(gRef);
     if (!room.exists() || room.data().status !== 'waiting') return false; const rm = room.data();
-    if (rm.currentPlayers < (rm.minPlayers || 2)) throw new Error(`At least ${rm.minPlayers || 2} players are needed to start`);
+    if (entriesOf(rm) < (rm.minPlayers || 2)) throw new Error(`At least ${rm.minPlayers || 2} players (or paper cartelas) are needed to start`);
     tx.set(P('bingoSecrets/' + roomId), { sequence: seq, createdAt: serverTimestamp() });
     tx.update(roomRef, { status: 'active', startedAt: serverTimestamp(), prizePool: prizeOf(rm, (rm.taken || []).length) });
     tx.set(gRef, { agentId: rm.agentId || '', status: 'active', drawnNumbers: [], drawCount: 0, lastNumber: 0, winners: [], startedAt: serverTimestamp(), nextDrawAt: Date.now() + 4000, roomName: rm.roomName }, { merge: true });
@@ -1122,7 +1206,9 @@ async function hostDraw(roomId) {
     const gRef = P('bingoGames/' + roomId); const g = await tx.get(gRef); const rm = await tx.get(P('bingoRooms/' + roomId)); const sc = await tx.get(P('bingoSecrets/' + roomId));
     if (!g.exists() || !rm.exists() || !sc.exists()) return; const gd = g.data(); if (gd.status !== 'active' || rm.data().status !== 'active') return;
     if (Date.now() < (gd.nextDrawAt || 0) - 300) return; // another host window already drew
-    const k = gd.drawCount; const n = sc.data().sequence[k]; if (!n) { exhausted = true; return; }
+    const k = gd.drawCount; const n = sc.data().sequence[k];
+    // with paper cartelas in play, wait for the caller to check them instead of refunding automatically
+    if (!n) { if (paperOf(rm.data()).length) tx.update(gRef, { nextDrawAt: Date.now() + 600000 }); else exhausted = true; return; }
     tx.set(P(`bingoGames/${roomId}/draws/${pad2(k + 1)}`), { number: n, seq: k + 1, at: serverTimestamp() });
     tx.update(gRef, { drawnNumbers: [...gd.drawnNumbers, n], drawCount: k + 1, lastNumber: n, nextDrawAt: Date.now() + rm.data().drawInterval * 1000 });
   });
@@ -1173,48 +1259,174 @@ async function rejectClaim(id, reason) {
 async function processClaims() {
   const pending = HOST.claims.filter((c) => c.status === 'pending' && tsMs(c.createdAt)); const byRoom = {};
   pending.forEach((c) => { (byRoom[c.roomId] = byRoom[c.roomId] || []).push(c); });
-  for (const [roomId, list] of Object.entries(byRoom)) { try { await processRoomClaims(roomId, list); } catch (e) { console.warn('claims', roomId, e); } }
+  for (const [roomId, list] of Object.entries(byRoom)) { if (HOST.games[roomId] && HOST.games[roomId].status === 'paused') continue; try { await processRoomClaims(roomId, list); } catch (e) { console.warn('claims', roomId, e); } }
 }
+// which of this player's cartelas were complete when they pressed BINGO
+async function evaluateClaim(roomId, room, draws, c) {
+  const p = await getData(`bingoRooms/${roomId}/players/${c.userId}`); if (!p) return null;
+  const upto = draws.filter((d) => tsMs(d.at) <= tsMs(c.createdAt)); const set = new Set(upto.map((d) => d.number)); const winNos = [];
+  for (const n of p.cartelaNos || []) { const cart = await getData(`bingoRooms/${roomId}/cartelas/${n}`); if (cart && cart.userId === c.userId && completedLines(cart.numbers, set, room.winningPattern).length) winNos.push(n); }
+  return winNos.length ? { c, k: upto.length, winNos } : null;
+}
+const claimWins = (v) => v.winNos.map((no) => ({ claim: v.c, no }));
 async function processRoomClaims(roomId, list) {
   const game = await getData('bingoGames/' + roomId); const room = await getData('bingoRooms/' + roomId);
+  if (game && game.status === 'paused') return; // held while the caller checks a paper card
   if (!game || !room || game.status !== 'active') { for (const c of list) await rejectClaim(c.id, 'The game is not running'); return; }
   const draws = (await qlist(`bingoGames/${roomId}/draws`)).sort((a, b) => a.seq - b.seq); const valid = [];
   for (const c of list.sort((a, b) => tsMs(a.createdAt) - tsMs(b.createdAt))) {
-    const p = await getData(`bingoRooms/${roomId}/players/${c.userId}`);
-    if (!p) { await rejectClaim(c.id, 'You are not a player in this game'); continue; }
-    const upto = draws.filter((d) => tsMs(d.at) <= tsMs(c.createdAt)); const set = new Set(upto.map((d) => d.number));
-    const winNos = [];
-    for (const n of p.cartelaNos || []) { const cart = await getData(`bingoRooms/${roomId}/cartelas/${n}`); if (cart && cart.userId === c.userId && completedLines(cart.numbers, set, room.winningPattern).length) winNos.push(n); }
-    if (winNos.length) valid.push({ c, k: upto.length, winNos });
-    else await rejectClaim(c.id, `No cartela completes "${PATTERNS[room.winningPattern]}" yet (${upto.length} numbers drawn).`);
+    const v = await evaluateClaim(roomId, room, draws, c);
+    if (v) valid.push(v); else await rejectClaim(c.id, `No cartela completes "${PATTERNS[room.winningPattern]}" yet.`);
   }
   if (!valid.length) return;
   const minK = Math.min(...valid.map((v) => v.k)); const winners = valid.filter((v) => v.k === minK);
   // one share for every winning cartela
-  const done = await hostFinish(roomId, winners.flatMap((w) => w.winNos.map((no) => ({ claim: w.c, no }))));
+  const done = await hostFinish(roomId, winners.flatMap(claimWins));
   for (const v of valid) if (!winners.includes(v)) await rejectClaim(v.c.id, done ? 'Another player completed the pattern first' : 'The game has already finished');
 }
+// wins: [{claim, no}] for app cartelas, [{paper: true, no}] for paper ones (paid in cash by the caller)
 async function hostFinish(roomId, wins) {
-  const players = await qlist(`bingoRooms/${roomId}/players`); const winIds = [...new Set(wins.map((w) => w.claim.userId))];
+  const players = await qlist(`bingoRooms/${roomId}/players`); const appWins = wins.filter((w) => w.claim); const winIds = [...new Set(appWins.map((w) => w.claim.userId))];
   return runTransaction(db, async (tx) => {
     const roomRef = P('bingoRooms/' + roomId); const gRef = P('bingoGames/' + roomId); const rm = await tx.get(roomRef); const g = await tx.get(gRef);
-    if (!g.exists() || g.data().status !== 'active') return false; const room = rm.data();
+    if (!g.exists() || !['active', 'paused'].includes(g.data().status)) return false; const room = rm.data();
     // the owner's cut of this agent's commission (reporting figure; set by the owner per agent)
     let sharePct = 0; if (room.agentId) { const a = await tx.get(P('users/' + room.agentId)); sharePct = a.exists() ? Number(a.data().ownerSharePct || 0) : 0; }
     const wallets = []; for (const id of winIds) wallets.push(await txWallet(tx, id));
-    const sold = (room.taken || []).length; const total = r2(room.entryFee * sold); const pool = prizeOf(room, sold); const per = Math.floor((pool / wins.length) * 100) / 100; const paid = r2(per * wins.length); const house = r2(total - paid);
-    const amountFor = (uid) => r2(per * wins.filter((w) => w.claim.userId === uid).length);
+    const sold = (room.taken || []).length; const paperSold = paperOf(room).length; const total = r2(room.entryFee * sold); const pool = prizeOf(room, sold); const per = Math.floor((pool / wins.length) * 100) / 100; const paid = r2(per * wins.length); const house = r2(total - paid);
+    const amountFor = (uid) => r2(per * appWins.filter((w) => w.claim.userId === uid).length);
     wallets.forEach((wr) => txApply(tx, wr, amountFor(wr.uid), 'won', { type: 'win', ref: roomId, desc: 'Prize: ' + room.roomName }));
     for (const p of players) {
       const got = amountFor(p.id); const spent = r2(room.entryFee * (p.cartelaNos || []).length);
       tx.update(P(`participations/${roomId}_${p.id}`), { status: 'completed', result: got ? 'Won' : 'Lost', coins: r2(got - spent) });
       tx.set(P('notifications/' + newId('notifications')), notifyDoc(p.id, got ? '🏆 You won!' : 'Game over', got ? `You won ${got} coins in ${room.roomName}.` : `${room.roomName} has finished. Better luck next time!`, 'game'));
     }
-    wins.forEach((w) => tx.update(P('claims/' + w.claim.id), { status: 'approved', reason: '', reviewedAt: serverTimestamp() }));
-    tx.update(gRef, { status: 'completed', winners: wins.map((w) => ({ uid: w.claim.userId, username: w.claim.username, cartelaNo: w.no })), prizePerWinner: per, prizePaid: paid, houseFee: house, ownerShare: r2(house * sharePct / 100), totalCollected: total, entryFee: room.entryFee, cartelaCount: sold, playerCount: players.length, winningPattern: room.winningPattern, round: room.round || 1, completedAt: serverTimestamp(), nextDrawAt: 0 });
+    appWins.forEach((w) => tx.update(P('claims/' + w.claim.id), { status: 'approved', reason: '', reviewedAt: serverTimestamp() }));
+    const winners = wins.map((w) => (w.claim ? { uid: w.claim.userId, username: w.claim.username, cartelaNo: w.no } : { uid: '', username: '', cartelaNo: w.no, paper: true }));
+    tx.update(gRef, { status: 'completed', winners, prizePerWinner: per, prizePaid: paid, houseFee: house, ownerShare: r2(house * sharePct / 100), totalCollected: total, entryFee: room.entryFee, cartelaCount: sold, paperCount: paperSold, paperStakes: r2(room.entryFee * paperSold), paperPrize: r2(per * (wins.length - appWins.length)), playerCount: players.length, winningPattern: room.winningPattern, round: room.round || 1, completedAt: serverTimestamp(), nextDrawAt: 0 });
     tx.update(roomRef, { status: 'completed', prizePool: pool, completedAt: serverTimestamp() });
     return true;
   });
+}
+// rebuild the sold list from what was actually paid for
+async function repairRoom(roomId) {
+  let freed = [];
+  await runTransaction(db, async (tx) => {
+    const ref = P('bingoRooms/' + roomId); const s = await tx.get(ref); const r = s.data(); if (r.status !== 'waiting') throw new Error('Only before the game starts');
+    const players = await qlist(`bingoRooms/${roomId}/players`);
+    const taken = [...new Set([...players.flatMap((p) => p.cartelaNos || []), ...paperOf(r)])];
+    freed = (r.taken || []).filter((n) => !taken.includes(n));
+    tx.update(ref, { taken, currentPlayers: players.length, prizePool: prizeOf(r, taken.length) });
+  });
+  return freed;
+}
+// ====================================================================
+// PAPER CARTELAS (the hall): numbers only, no names. Same 1-300 book as the app.
+// ====================================================================
+const paperOf = (r) => (r && r.paper) || [];
+const entriesOf = (r) => (r.currentPlayers || 0) + paperOf(r).length;
+// "75" or "10-20, 35"
+function parseNumbers(text) {
+  const out = new Set();
+  for (const part of String(text).split(/[,\s]+/).filter(Boolean)) {
+    const m = part.match(/^(\d+)(?:-(\d+))?$/); const a = m && Number(m[1]); const b = m && Number(m[2] || m[1]);
+    if (!m || a < 1 || b > CARTELA_COUNT || a > b) throw new Error(`"${part}" is not a cartela number from 1 to ${CARTELA_COUNT}`);
+    for (let n = a; n <= b; n++) out.add(n);
+  }
+  return [...out];
+}
+async function sellPaper(roomId, nos, undo) {
+  let changed = [];
+  await runTransaction(db, async (tx) => {
+    const ref = P('bingoRooms/' + roomId); const s = await tx.get(ref); if (!s.exists()) throw new Error('Room not found'); const r = s.data();
+    if (r.status !== 'waiting') throw new Error('Cartelas can only be sold before the game starts');
+    const taken = r.taken || []; const paper = paperOf(r);
+    changed = nos.filter((n) => (undo ? paper.includes(n) : !taken.includes(n)));
+    const nextPaper = undo ? paper.filter((n) => !changed.includes(n)) : [...paper, ...changed];
+    const nextTaken = undo ? taken.filter((n) => !changed.includes(n)) : [...taken, ...changed];
+    const ready = (r.currentPlayers || 0) + nextPaper.length >= (r.minPlayers || 2);
+    tx.update(ref, { paper: nextPaper, taken: nextTaken, prizePool: prizeOf(r, nextTaken.length), startAt: ready ? r.startAt || (r.startDelay > 0 ? Date.now() + r.startDelay * 1000 : 0) : 0 });
+  });
+  if (changed.length) await audit(undo ? 'paper_unsell' : 'paper_sell', `${roomId}: ${changed.join(', ')}`);
+  return changed;
+}
+function paperModal(roomId) {
+  const sel = new Set(); let room = null; const btns = [];
+  const grid = h('div', { class: 'picker' }); const info = h('div', { class: 'small' });
+  const input = h('input', { placeholder: 'e.g. 75 or 10-20, 35', inputmode: 'text' });
+  const paint = () => {
+    const taken = new Set((room && room.taken) || []); const paper = new Set(paperOf(room));
+    btns.forEach((b, i) => { const n = i + 1; b.className = sel.has(n) ? 'sel' : paper.has(n) ? 'paper' : ''; b.disabled = taken.has(n) && !paper.has(n); });
+    info.textContent = `Paper sold: ${paper.size} (${coins(paper.size * ((room && room.entryFee) || 0))} cash) · App sold: ${taken.size - paper.size}` + (sel.size ? ` · Selected: ${[...sel].join(', ')}` : '');
+  };
+  for (let n = 1; n <= CARTELA_COUNT; n++) { const b = h('button', { type: 'button', onclick: () => { if (sel.has(n)) sel.delete(n); else sel.add(n); paint(); } }, String(n)); btns.push(b); grid.append(b); }
+  const apply = (label, cls, undo) => { const b = h('button', { class: 'btn ' + cls, style: 'flex:1' }, label); b.onclick = () => guarded(b, async () => {
+    const nos = [...new Set([...sel, ...parseNumbers(input.value)])]; if (!nos.length) throw new Error('Type or tap a cartela number');
+    const done = await sellPaper(roomId, nos, undo); sel.clear(); input.value = ''; paint();
+    const skipped = nos.filter((n) => !done.includes(n));
+    toast(`${done.length} ${undo ? 'unmarked' : 'marked sold'}` + (skipped.length ? `. Skipped: ${skipped.join(', ')}` : ''), skipped.length ? 'err' : 'ok'); }); return b; };
+  let unsub = () => {};
+  const close = modal('Paper cartela sales', h('div', {}, input, grid, info, h('div', { class: 'row sheet-actions' }, apply('Mark sold', 'gold', false), apply('Unmark', '', true)),
+    h('div', { class: 'row', style: 'margin-top:8px' }, h('button', { class: 'btn', onclick: () => printModal() }, '🖨 Print cartelas'), h('button', { class: 'btn', style: 'margin-left:auto', onclick: () => { unsub(); close(); } }, 'Done'))), { sticky: true, noFocus: true, full: true });
+  unsub = sub(listen(P('bingoRooms/' + roomId), (s) => { room = s.exists() ? s.data() : null; paint(); }));
+}
+function printModal() {
+  const from = h('input', { type: 'number', min: 1, max: CARTELA_COUNT, value: 1 }); const to = h('input', { type: 'number', min: 1, max: CARTELA_COUNT, value: CARTELA_COUNT });
+  const print = h('button', { class: 'btn gold block', style: 'margin-top:12px' }, '🖨 Print');
+  const close = modal('Print cartelas', h('div', {}, h('div', { class: 'grid g2' }, field('From No.', from), field('To No.', to)), h('p', { class: 'muted small' }, 'Four cartelas per page. On a phone you can choose "Save as PDF".'), print, h('button', { class: 'btn block', style: 'margin-top:8px', onclick: () => close() }, 'Close')));
+  print.onclick = () => guarded(print, async () => {
+    const a = num(from.value), b = num(to.value); if (!Number.isInteger(a) || !Number.isInteger(b) || a < 1 || b > CARTELA_COUNT || a > b) throw new Error(`Choose numbers from 1 to ${CARTELA_COUNT}`);
+    const old = document.getElementById('printarea'); if (old) old.remove();
+    const cards = []; for (let n = a; n <= b; n++) cards.push(h('div', { class: 'pcard' }, h('div', { class: 'ptitle' }, `${THEME.name} · No. ${n}`), h('div', { class: 'pgrid' }, LETTERS.map((L) => h('b', {}, L)), BOOK[n - 1].map((v) => h('span', {}, v === 0 ? 'FREE' : String(v))))));
+    document.body.append(h('div', { id: 'printarea' }, cards)); window.print();
+  });
+}
+
+// ---------- the caller's controls on the game screen ----------
+// A paper player shouts: STOP, type the card number, check, then pay and finish.
+async function finishPaper(roomId, nos) {
+  const game = await getData('bingoGames/' + roomId); const room = await getData('bingoRooms/' + roomId);
+  if (!game || !room || !['active', 'paused'].includes(game.status)) throw new Error('The game is not running');
+  const set = new Set(game.drawnNumbers || []);
+  for (const n of nos) if (!paperOf(room).includes(n) || !completedLines(BOOK[n - 1], set, room.winningPattern).length) throw new Error(`Cartela ${n} is not a winner`);
+  // app players who pressed BINGO before the stop share the prize (or take it, if they claimed on an earlier number)
+  const pending = (await slist('claims', where('roomId', '==', roomId))).filter((c) => c.status === 'pending');
+  const draws = (await qlist(`bingoGames/${roomId}/draws`)).sort((a, b) => a.seq - b.seq);
+  const valid = []; for (const c of pending) { const v = await evaluateClaim(roomId, room, draws, c); if (v) valid.push(v); }
+  const minK = Math.min(draws.length, ...valid.map((v) => v.k));
+  const wins = [...valid.filter((v) => v.k === minK).flatMap((v) => claimWins(v)), ...(minK === draws.length ? nos.map((no) => ({ paper: true, no })) : [])];
+  if (!(await hostFinish(roomId, wins))) throw new Error('The game has already finished');
+  await audit('paper_winner', `${roomId}: cartela ${nos.join(', ')}`);
+  for (const v of valid) if (v.k !== minK) await rejectClaim(v.c.id, 'Another player completed the pattern first');
+}
+function callerPanel(roomId, getState) {
+  const winners = new Set();
+  const toggle = h('button', { class: 'btn block stopplay' });
+  const input = h('input', { type: 'number', min: 1, max: CARTELA_COUNT, inputmode: 'numeric', placeholder: 'Paper cartela No.', style: 'flex:1;width:auto' });
+  const result = h('div', {}); const list = h('div', {});
+  const check = h('button', { class: 'btn gold' }, 'Check');
+  const el = h('div', { class: 'card', id: 'caller' }, toggle, h('div', { class: 'row', style: 'margin-top:10px' }, input, check), result, list);
+  const running = () => ['active', 'paused'].includes((getState().room || {}).status);
+  toggle.onclick = () => guarded(toggle, async () => { const { room } = getState(); if (room.status === 'active') await hostSetPaused(roomId, true); else if (room.status === 'paused') await hostSetPaused(roomId, false); });
+  const paintList = () => {
+    if (!winners.size) return list.replaceChildren();
+    const pay = h('button', { class: 'btn primary block', style: 'margin-top:8px' }, `Confirm winner: cartela ${[...winners].join(', ')}`);
+    pay.onclick = () => confirmBox('Finish the game?', `Cartela ${[...winners].join(', ')} wins. The game ends and you pay the paper prize in cash.`, 'Confirm and finish', async () => { await finishPaper(roomId, [...winners]); winners.clear(); paintList(); result.replaceChildren(); });
+    list.replaceChildren(pay, h('button', { class: 'btn sm', style: 'margin-top:6px', onclick: () => { winners.clear(); paintList(); } }, 'Clear'));
+  };
+  check.onclick = () => guarded(check, async () => {
+    const n = num(input.value); if (!Number.isInteger(n) || n < 1 || n > CARTELA_COUNT) throw new Error(`Type a number from 1 to ${CARTELA_COUNT}`);
+    if (!running()) throw new Error('The game is not running');
+    if (getState().room.status === 'active') await hostSetPaused(roomId, true); // always stop before checking
+    const room = await getData('bingoRooms/' + roomId); const game = await getData('bingoGames/' + roomId); const set = new Set(game.drawnNumbers || []);
+    const sold = paperOf(room).includes(n); const win = sold && completedLines(BOOK[n - 1], set, room.winningPattern).length > 0;
+    if (win) { winners.add(n); paintList(); }
+    result.replaceChildren(h('div', { class: win ? 'info-box' : 'warn-box', style: 'margin-top:10px' }, win ? `✅ Cartela ${n} WINS` : sold ? `❌ Cartela ${n} is not complete yet. Press PLAY to continue.` : `❌ Cartela ${n} was not sold on paper`), h('div', { style: 'max-width:230px;margin:8px auto' }, cartelaCard(n, BOOK[n - 1], set, room.winningPattern)));
+    input.value = '';
+  });
+  input.addEventListener('keydown', (e) => { if (e.key === 'Enter') check.click(); });
+  el.update = () => { const s = (getState().room || {}).status; el.style.display = running() ? '' : 'none'; toggle.textContent = s === 'paused' ? '▶ PLAY' : '⏸ STOP'; toggle.className = 'btn block stopplay ' + (s === 'paused' ? 'play' : 'stop'); };
+  return el;
 }
 
 // ====================================================================
@@ -1229,9 +1441,10 @@ function roomControls(id, r) {
   if (mine && r.status === 'waiting') out.push(b('▶ Start', 'primary', async () => { if (!(await hostStartGame(id))) throw new Error('Could not start'); toast('Game started', 'ok'); }));
   if (mine && r.status === 'active') out.push(b('⏸ Pause', '', () => hostSetPaused(id, true)));
   if (mine && r.status === 'paused') out.push(b('▶ Resume', 'primary', () => hostSetPaused(id, false)));
-  if (['waiting', 'active', 'paused'].includes(r.status)) out.push(h('button', { class: 'btn sm danger', onclick: () => confirmBox('End this game?', 'All entry fees are refunded and the room stops repeating.', 'End & refund', async () => { await hostCancel(id, 'closed', 'Ended by the administrator'); }, true) }, '⛔ End & refund'));
+  if (['waiting', 'active', 'paused'].includes(r.status)) out.push(h('button', { class: 'btn sm danger', onclick: () => confirmBox('End this game?', 'App players are refunded' + ((r.paper || []).length ? `, and you must return cash for ${r.paper.length} paper cartelas` : '') + '. The room stops repeating.', 'End & refund', async () => { await hostCancel(id, 'closed', 'Ended by the administrator'); }, true) }, '⛔ End & refund'));
   if (mine && r.repeat && r.status !== 'closed') out.push(b('🔁 Stop repeating', '', async () => { await updateDoc(P('bingoRooms/' + id), { repeat: false }); toast('This is now the last round', 'ok'); }));
-  out.push(h('button', { class: 'btn sm', onclick: () => go('game', { roomId: id }) }, '👁 Watch'));
+  if (r.status === 'waiting') { out.push(h('button', { class: 'btn sm gold', onclick: () => paperModal(id) }, '🧾 Paper sales')); out.push(b('🔧 Free stuck cartelas', '', async () => { const f = await repairRoom(id); toast(f.length ? 'Freed: ' + f.join(', ') : 'No stuck cartelas found', 'ok'); })); }
+  out.push(h('button', { class: 'btn sm', onclick: () => go('game', { roomId: id }) }, '🎛 Open game'));
   return h('div', { class: 'row' }, out);
 }
 // agentId -> name, for the owner's screens
@@ -1248,7 +1461,7 @@ ADMIN_VIEWS.overview = async (main) => {
     const list = [...act, ...wait];
     live.replaceChildren(...(list.length ? list.map((r) => h('div', { class: 'card room ' + r.status }, h('div', { class: 'row sb' }, h('b', {}, r.roomName), statusPill(r.status)), h('div', { class: 'muted small' }, `${isOwner() ? houseName(names, r.agentId) + ' · ' : ''}${r.currentPlayers}/${r.maxPlayers} players · ${(r.taken || []).length} cartelas · prize ${coins(r.prizePool)}`), roomControls(r.id, r))) : [h('div', { class: 'card empty', style: 'grid-column:1/-1' }, 'No live or waiting games. Create one in the Bingo tab.')]));
   };
-  main.replaceChildren(h('h2', {}, 'Overview'), h('div', { class: 'card', style: 'margin-bottom:14px' }, h('b', {}, '⚙️ Host engine: '), 'this browser tab runs the draws, claim checks and payouts for your own rooms. Keep it open and the screen on while games are running.'), kp, h('h2', { style: 'margin-top:18px' }, 'Live & waiting games'), live);
+  main.replaceChildren(h('h2', {}, 'Overview'), h('div', { class: 'card', style: 'margin-bottom:14px' }, h('b', {}, '⚙️ Host engine: '), 'this browser tab runs the draws, claim checks and payouts for your own rooms. Keep it open and the screen on while games are running.'), kp, isAgent() ? h('div', { class: 'info-box', style: 'margin-top:14px;word-break:break-all' }, 'Your player sign-up link: ' + `${location.origin}${location.pathname}?agent=${S.user.code}`) : null, h('h2', { style: 'margin-top:18px' }, 'Live & waiting games'), live, isOwner() ? ownerBoard() : null);
   sub(listen(scoped('bingoRooms'), (s) => { rooms = s.docs.map((d) => ({ id: d.id, ...d.data() })); draw(); }));
 };
 
@@ -1326,7 +1539,7 @@ ADMIN_VIEWS.agents = async (main) => {
     const link = `${location.origin}${location.pathname}?agent=${a.code}`;
     const act = (label, cls, fn) => { const b = h('button', { class: 'btn sm ' + cls }, label); b.onclick = () => guarded(b, fn); return b; };
     return h('div', { class: 'card' }, h('div', { class: 'row sb' }, h('b', {}, a.username), h('span', { class: 'pill ' + (a.status === 'active' ? 'good' : 'bad') }, a.status)),
-      h('div', { class: 'muted small' }, `${a.email} · ${players.filter((p) => p.agentId === a.id).length} players`), h('div', { class: 'small', style: 'word-break:break-all' }, 'Player sign-up link: ', link),
+      h('div', { class: 'muted small' }, `${a.email} · ${players.filter((p) => p.agentId === a.id).length} players`), h('div', { class: 'small', style: 'word-break:break-all' }, 'Player sign-up link: ', link), h('div', { class: 'small muted', style: 'word-break:break-all' }, 'Agent login: ', `${location.origin}${location.pathname}?admin`),
       a.status === 'removed' ? null : h('div', {}, h('div', { class: 'row small', style: 'margin:8px 0' }, 'Owner share of commission %', sh, act('Save', '', async () => { const s = num(sh.value); if (!(s >= 0 && s <= 100)) throw new Error('0-100'); await updateDoc(P('users/' + a.id), { ownerSharePct: s }); await audit('set_share', `${a.username} ${s}%`); toast('Saved', 'ok'); })),
         h('div', { class: 'row' }, act('🔑 Send password reset', '', async () => { await sendPasswordResetEmail(auth, a.email); await audit('reset_password', a.username); toast('Reset email sent to ' + a.email, 'ok'); }),
           act(a.status === 'active' ? 'Suspend' : 'Activate', '', async () => { const st = a.status === 'active' ? 'suspended' : 'active'; await updateDoc(P('users/' + a.id), { status: st }); await updateDoc(P('agentCodes/' + a.code), { active: st === 'active' }); await audit(st === 'active' ? 'activate_agent' : 'suspend_agent', a.username); go('agents'); }),
@@ -1359,13 +1572,13 @@ ADMIN_VIEWS.deposits = async (main) => {
   const names = await agentNames(); let filter = S.depFilter || 'pending'; const box = h('div', {}); let all = [];
   const tab = (id, l) => h('button', { class: filter === id ? 'on' : '', onclick: () => { filter = S.depFilter = id; draw(); paintTabs(); } }, l); const tabs = h('div', { class: 'seg', style: 'max-width:420px;margin-bottom:12px' });
   const paintTabs = () => tabs.replaceChildren(tab('pending', 'Pending'), tab('approved', 'Approved'), tab('rejected', 'Rejected'));
-  const view = async (d) => { const close = modal('Deposit evidence', h('div', {}, spinner()), { wide: true }); try { const ev = d.hasEvidence ? await getData('depositEvidence/' + d.id) : null; document.querySelector('.modal:last-of-type').replaceChildren(h('h2', {}, `${d.username}: ${fmt(d.amount)} coins`), ev ? h('img', { class: 'evidence', src: ev.img }) : h('p', { class: 'muted' }, 'No photo attached.'), h('p', {}, 'Reference: ', d.transactionReference || '—'), h('p', {}, 'Notes: ', d.notes || '—'), h('button', { class: 'btn block', onclick: () => document.querySelector('.modal-bg:last-of-type').remove() }, 'Close')); } catch (e) { close(); fail(e); } };
+  const view = async (d) => { const close = modal('Deposit evidence', h('div', {}, spinner()), { wide: true }); try { const ev = d.hasEvidence ? await getData('depositEvidence/' + d.id) : null; document.querySelector('.modal:last-of-type').replaceChildren(h('h2', {}, `${d.username}: ${fmt(d.amount)} coins`), ev ? h('img', { class: 'evidence', src: ev.img }) : h('p', { class: 'muted' }, 'No photo attached.'), h('p', {}, 'Reference: ', d.transactionReference || '—'), h('p', {}, 'Notes: ', d.notes || '—'), ev && d.status !== 'pending' ? h('button', { class: 'btn danger block', style: 'margin-bottom:8px', onclick: (e) => guarded(e.target, async () => { await deleteDoc(P('depositEvidence/' + d.id)); await updateDoc(P('depositRequests/' + d.id), { hasEvidence: false }); toast('Photo deleted', 'ok'); document.querySelector('.modal-bg:last-of-type').remove(); }) }, '🗑 Delete this photo') : null, h('button', { class: 'btn block', onclick: () => document.querySelector('.modal-bg:last-of-type').remove() }, 'Close')); } catch (e) { close(); fail(e); } };
   const draw = () => {
     const list = all.filter((d) => d.status === filter).sort((a, b) => tsMs(b.createdAt) - tsMs(a.createdAt));
     box.replaceChildren(list.length ? h('div', { class: 'grid g2' }, list.map((d) => h('div', { class: 'card' }, h('div', { class: 'row sb' }, h('b', {}, d.username + (isOwner() && d.agentId ? ` · agent ${houseName(names, d.agentId)}` : '')), statusPill(d.status)), h('div', { style: 'font:700 1.6rem var(--display)' }, coins(d.amount)), h('div', { class: 'muted small' }, fmtDT(d.createdAt) + (d.transactionReference ? ' · ref ' + d.transactionReference : '')), d.rejectionReason ? h('div', { class: 'neg small' }, d.rejectionReason) : null, d.status === 'pending' && d.transactionReference && all.some((x) => x.id !== d.id && (x.transactionReference || '').toLowerCase() === d.transactionReference.toLowerCase()) ? h('div', { class: 'warn-box' }, '⚠ This reference was used in another request') : null,
       h('div', { class: 'row', style: 'margin-top:10px' }, h('button', { class: 'btn sm', onclick: () => view(d) }, '🖼 Evidence'), d.status === 'pending' ? [h('button', { class: 'btn sm primary', onclick: (e) => guarded(e.target, async () => { await approveDeposit(d); toast('Deposit approved', 'ok'); }) }, 'Approve'), h('button', { class: 'btn sm danger', onclick: () => reasonBox('Reject deposit', 'Why?', 'Reject', async (r) => { await rejectDeposit(d, r); toast('Rejected', 'ok'); }) }, 'Reject')] : null)))) : h('div', { class: 'card empty' }, 'Nothing here.'));
   };
-  paintTabs(); main.replaceChildren(h('h2', {}, 'Deposit requests'), tabs, box);
+  paintTabs(); main.replaceChildren(h('h2', {}, 'Deposit requests'), payAccountCard(), tabs, box);
   sub(listen(scoped('depositRequests'), (s) => { all = s.docs.map((d) => ({ id: d.id, ...d.data() })); draw(); }));
 };
 
@@ -1445,7 +1658,7 @@ function roundRows(games, rooms) {
   return games.filter((g) => g.status === 'completed' && (g.winners || []).length).map((g) => {
     const rm = rooms[g.id] || {};
     const prizes = g.prizePaid != null ? g.prizePaid : r2(g.prizePerWinner * g.winners.length);
-    return { at: tsMs(g.completedAt), room: g.roomName, round: g.round || 1, agentId: g.agentId || '', pattern: g.winningPattern || rm.winningPattern || '', players: g.playerCount || rm.currentPlayers || 0, cartelas: g.cartelaCount || rm.currentPlayers || 0, stakes: g.totalCollected || 0, prizes, commission: g.houseFee || 0, ownerShare: g.ownerShare || 0, winners: g.winners.map((w) => w.username + (w.cartelaNo ? ' #' + w.cartelaNo : '')).join(' + ') };
+    return { paper: g.paperCount || 0, paperStakes: g.paperStakes || 0, paperPrize: g.paperPrize || 0, at: tsMs(g.completedAt), room: g.roomName, round: g.round || 1, agentId: g.agentId || '', pattern: g.winningPattern || rm.winningPattern || '', players: g.playerCount || rm.currentPlayers || 0, cartelas: g.cartelaCount || rm.currentPlayers || 0, stakes: g.totalCollected || 0, prizes, commission: g.houseFee || 0, ownerShare: g.ownerShare || 0, winners: g.winners.map((w) => (w.paper ? 'Cartela ' + w.cartelaNo + ' (paper)' : w.username + (w.cartelaNo ? ' #' + w.cartelaNo : ''))).join(' + ') };
   });
 }
 // viewer '' = owner: keeps house commission + shares from agents. Otherwise an agent: commission minus the owner's share.
@@ -1476,19 +1689,14 @@ ADMIN_VIEWS.finance = async (main) => {
     const heads = ['', 'Rounds', 'Cartelas', 'Stakes', 'Prizes', 'Commission', isOwner() ? 'From agents' : 'Owner share', 'Net house'];
     const line = (label, x) => h('tr', {}, h('td', {}, label), [x.rounds, x.cartelas, x.stakes, x.prizes, x.commission, x.ownerShare, x.net].map((v) => h('td', { class: 'num' }, fmt(v))));
     out.replaceChildren(
-      h('div', { class: 'grid g4' }, kpi('Net house gain', coins(s.net), isOwner() ? 'your commission + agent shares' : 'commission − owner share', '🏦'), kpi('Gross commission', coins(s.commission), 'from all these rounds', '💰'), kpi('Stakes collected', coins(s.stakes), `${s.cartelas} cartelas`, '🎟️'), kpi('Prizes paid', coins(s.prizes), `${s.rounds} rounds`, '🏆'), kpi('Deposits approved', coins(dep.reduce((x, d) => x + d.amount, 0)), `${dep.length} requests`, '⬇️'), kpi('Withdrawals', coins(wd.reduce((x, d) => x + d.amount, 0)), `${wd.length} approved`, '⬆️')),
+      h('div', { class: 'grid g4' }, kpi('Net house gain', coins(s.net), isOwner() ? 'your commission + agent shares' : 'commission − owner share', '🏦'), kpi('Gross commission', coins(s.commission), 'from all these rounds', '💰'), kpi('Stakes collected', coins(s.stakes), `${s.cartelas} cartelas`, '🎟️'), kpi('Prizes paid', coins(s.prizes), `${s.rounds} rounds`, '🏆'), kpi('Deposits approved', coins(dep.reduce((x, d) => x + d.amount, 0)), `${dep.length} requests`, '⬇️'), kpi('Withdrawals', coins(wd.reduce((x, d) => x + d.amount, 0)), `${wd.length} approved`, '⬆️'), kpi('Paper cash sales', coins(rows.reduce((x, r) => x + r.paperStakes, 0)), `${rows.reduce((x, r) => x + r.paper, 0)} paper cartelas`, '🧾'), kpi('Paper prizes (cash)', coins(rows.reduce((x, r) => x + r.paperPrize, 0)), 'paid by hand', '💵')),
       groups.length ? h('div', { class: 'card', style: 'margin-top:14px' }, h('h3', { style: 'margin-top:0' }, 'Net house gain'), h('div', { class: 'chart' }, groups.slice(0, 15).map(([k, x]) => h('div', {}, h('span', {}, k), h('div', { class: 'bar' }, h('i', { style: `width:${Math.round(Math.abs(x.net) / max * 100)}%` })), h('span', { class: 'right' }, fmt(x.net)))))) : null,
       h('div', { class: 'card', style: 'margin-top:14px' }, groups.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, heads.map((x, i) => h('th', { class: i ? 'num' : '' }, x)))), h('tbody', {}, groups.slice(0, 200).map(([k, x]) => line(k, x)), line(h('b', {}, 'Total'), s)))) : h('p', { class: 'muted' }, 'No finished rounds in this period.')));
   };
   [preset, from, to, by, who].forEach((x) => x && x.addEventListener('change', draw));
-  const exp = h('button', { class: 'btn', onclick: () => downloadText('bingo-rounds.csv', '\ufeff' + ['Date,Room,Round,House,Game type,Players,Cartelas,Stakes,Prizes,Commission,Owner share,Net,Winners', ...shownRows.map((r) => [new Date(r.at).toLocaleString(), r.room, r.round, houseName(names, r.agentId), PATTERNS[r.pattern] || '', r.players, r.cartelas, r.stakes, r.prizes, r.commission, r.ownerShare, netOf(r, viewer), r.winners].map((x) => { let v = String(x); if (/^[=+@]/.test(v)) v = "'" + v; return `"${v.replace(/"/g, '""')}"`; }).join(','))].join('\n'), 'text/csv') }, '⬇ Export CSV');
-  const wBox = h('div', {}); const wPend = wds.filter((w) => w.status === 'pending' && isMyHouse(w));
-  wBox.append(wPend.length ? h('table', {}, h('tbody', {}, wPend.map((w) => h('tr', {}, h('td', {}, w.username), h('td', { class: 'num' }, fmt(w.amount)), h('td', {}, h('button', { class: 'btn sm primary', onclick: (e) => guarded(e.target, async () => {
-    await runTransaction(db, async (tx) => { const ref = P('withdrawalRequests/' + w.id); const s = await tx.get(ref); if (s.data().status !== 'pending') throw new Error('Already reviewed'); const wr = await txWallet(tx, w.userId); txApply(tx, wr, -w.amount, 'withdrawal', { type: 'withdrawal', ref: w.id, desc: 'Withdrawal (simulation)' }); tx.update(ref, { status: 'approved', reviewedAt: serverTimestamp(), reviewedBy: S.user.id }); });
-    await audit('approve_withdrawal', `${w.username} ${w.amount}`); toast('Approved', 'ok'); go('finance'); }) }, 'Approve'), ' ', h('button', { class: 'btn sm danger', onclick: () => reasonBox('Reject withdrawal', 'Why?', 'Reject', async (r) => { await updateDoc(P('withdrawalRequests/' + w.id), { status: 'rejected', rejectionReason: r, reviewedAt: serverTimestamp(), reviewedBy: S.user.id }); await audit('reject_withdrawal', w.username); go('finance'); }) }, 'Reject')))))) : h('p', { class: 'muted' }, 'No pending withdrawal requests.'));
+  const exp = h('button', { class: 'btn', onclick: () => downloadText('bingo-rounds.csv', '\ufeff' + ['Date,Room,Round,House,Game type,Players,Cartelas,Stakes,Prizes,Commission,Owner share,Net,Winners,Paper cartelas,Paper cash,Paper prizes', ...shownRows.map((r) => [new Date(r.at).toLocaleString(), r.room, r.round, houseName(names, r.agentId), PATTERNS[r.pattern] || '', r.players, r.cartelas, r.stakes, r.prizes, r.commission, r.ownerShare, netOf(r, viewer), r.winners, r.paper, r.paperStakes, r.paperPrize].map((x) => { let v = String(x); if (/^[=+@]/.test(v)) v = "'" + v; return `"${v.replace(/"/g, '""')}"`; }).join(','))].join('\n'), 'text/csv') }, '⬇ Export CSV');
   main.replaceChildren(h('div', { class: 'row sb' }, h('h2', {}, 'Finance'), exp),
-    h('div', { class: 'card' }, h('div', { class: 'grid g3' }, field('Period', preset), field('Break down by', by), who ? field('Whose rooms', who) : null), custom), out,
-    h('div', { class: 'card', style: 'margin-top:14px' }, h('h3', { style: 'margin-top:0' }, 'Your pending withdrawal requests (simulation)'), wBox));
+    h('div', { class: 'card' }, h('div', { class: 'grid g3' }, field('Period', preset), field('Break down by', by), who ? field('Whose rooms', who) : null), custom), out);
   draw();
 };
 
@@ -1510,12 +1718,116 @@ ADMIN_VIEWS.settings = async (main) => {
     await setDoc(P('settings/cartelas'), { text: v }); await loadBook(); await audit('update_cartelas', v ? 'custom book' : 'built-in book'); toast(v ? 'Your 300 cartelas are saved' : 'Using the built-in cartelas', 'ok'); });
   const exportBook = h('button', { class: 'btn', style: 'margin-top:10px', onclick: () => downloadText('cartelas.csv', ['No,' + Array.from({ length: 25 }, (_, i) => LETTERS[i % 5] + (Math.floor(i / 5) + 1)).join(','), ...BOOK.map((n, i) => [i + 1, ...n.map((v) => v || 'FREE')].join(','))].join('\n'), 'text/csv') }, '⬇ Download the 300 cartelas (to print or check)');
   main.replaceChildren(h('h2', {}, 'Settings'), h('div', { class: 'grid g2' }, h('div', { class: 'card' }, field('Default house fee %', pct), field('Default draw interval (s)', iv), h('label', {}, 'Game types that can be created'), checks.map(([, box, label]) => h('label', { class: 'row', style: 'margin:4px 0' }, box, label)), h('label', { class: 'row', style: 'margin-top:10px' }, wd, 'Enable withdrawal requests (simulation only)'), save),
-    h('div', { class: 'card' }, h('h3', { style: 'margin-top:0' }, 'Cartela book (No. 1-300)'), h('p', { class: 'muted small' }, 'Leave empty to use the built-in cartelas. If you already have printed cartelas, paste them here.'), text, h('div', { class: 'row' }, saveBook, exportBook))));
+    h('div', { class: 'card' }, h('h3', { style: 'margin-top:0' }, 'Cartela book (No. 1-300)'), h('p', { class: 'muted small' }, 'Leave empty to use the built-in cartelas. If you already have printed cartelas, paste them here.'), text, h('div', { class: 'row' }, saveBook, exportBook, h('button', { class: 'btn', style: 'margin-top:10px', onclick: () => printModal() }, '🖨 Print cartelas'))), eraseCard()));
 };
 ADMIN_VIEWS.audit = async (main) => {
   const logs = (await qlist('auditLogs')).sort((a, b) => tsMs(b.createdAt) - tsMs(a.createdAt)).slice(0, 200);
   main.replaceChildren(h('h2', {}, 'Audit log'), h('div', { class: 'card' }, logs.length ? h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['When', 'Admin', 'Action', 'Detail'].map((x) => h('th', {}, x)))), h('tbody', {}, logs.map((l) => h('tr', {}, h('td', { class: 'nowrap' }, fmtDT(l.createdAt)), h('td', {}, l.adminName), h('td', {}, h('span', { class: 'pill' }, l.action)), h('td', { class: 'small' }, l.detail)))))) : h('p', { class: 'muted' }, 'Nothing logged yet.')));
 };
+// ====================================================================
+// WITHDRAWALS, PAYMENT ACCOUNT, OWNER DASHBOARD, ERASE TOOLS
+// ====================================================================
+async function approveWithdrawal(w) {
+  await runTransaction(db, async (tx) => {
+    const ref = P('withdrawalRequests/' + w.id); const s = await tx.get(ref); if (!s.exists() || s.data().status !== 'pending') throw new Error('Already reviewed');
+    const amount = s.data().amount; const wr = await txWallet(tx, w.userId);
+    txApply(tx, wr, -amount, 'withdrawal', { type: 'withdrawal', ref: w.id, desc: 'Withdrawal (simulation)' });
+    tx.update(ref, { status: 'approved', reviewedAt: serverTimestamp(), reviewedBy: S.user.id });
+    tx.set(P('notifications/' + newId('notifications')), notifyDoc(w.userId, '✅ Withdrawal approved', `${amount} coins were taken from your wallet.`, 'wallet'));
+  });
+  await audit('approve_withdrawal', `${w.username} ${w.amount}`);
+}
+ADMIN_VIEWS.withdrawals = async (main) => {
+  const names = await agentNames(); const box = h('div', {});
+  main.replaceChildren(h('h2', {}, 'Withdrawal requests'), box);
+  sub(listen(scoped('withdrawalRequests'), async (s) => {
+    const all = s.docs.map((d) => ({ id: d.id, ...d.data() })).sort((a, b) => (a.status === 'pending' ? 0 : 1) - (b.status === 'pending' ? 0 : 1) || tsMs(b.createdAt) - tsMs(a.createdAt)).slice(0, 60);
+    const wallets = {}; await Promise.all(all.filter((w) => w.status === 'pending').map(async (w) => { try { wallets[w.userId] = await getData('wallets/' + w.userId); } catch { /* ignore */ } }));
+    box.replaceChildren(all.length ? h('div', { class: 'grid g2' }, all.map((w) => {
+      const ok = h('button', { class: 'btn sm primary' }, 'Approve'); ok.onclick = () => confirmBox('Approve withdrawal?', `${w.username}: ${fmt(w.amount)} coins will be taken from the wallet.`, 'Approve', async () => { await approveWithdrawal(w); toast('Approved', 'ok'); });
+      const no = h('button', { class: 'btn sm danger', onclick: () => reasonBox('Reject withdrawal', 'Why?', 'Reject', async (r) => { await updateDoc(P('withdrawalRequests/' + w.id), { status: 'rejected', rejectionReason: r, reviewedAt: serverTimestamp(), reviewedBy: S.user.id }); await notify(w.userId, '❌ Withdrawal rejected', r, 'wallet'); await audit('reject_withdrawal', w.username); }) }, 'Reject');
+      return h('div', { class: 'card' }, h('div', { class: 'row sb' }, h('b', {}, w.username + (isOwner() && w.agentId ? ` · agent ${houseName(names, w.agentId)}` : '')), statusPill(w.status)), h('div', { style: 'font:700 2rem var(--display)' }, coins(w.amount)),
+        h('div', { class: 'muted small' }, fmtDT(w.createdAt) + (wallets[w.userId] ? ` · balance ${fmt(wallets[w.userId].balance)}` : '') + (w.notes ? ` · ${w.notes}` : '')), w.rejectionReason ? h('div', { class: 'neg small' }, w.rejectionReason) : null,
+        w.status === 'pending' ? h('div', { class: 'row', style: 'margin-top:10px' }, ok, no) : null);
+    })) : h('div', { class: 'card empty' }, 'No withdrawal requests.'));
+  }));
+};
+
+// where players send their money: one per house, visible only to that house's players
+const payKey = () => myAgentId() || 'owner';
+function payAccountCard() {
+  const text = h('textarea', { rows: 3, maxlength: 300, placeholder: 'e.g. Telebirr 09xxxxxxxx (name)' });
+  const save = h('button', { class: 'btn', style: 'margin-top:8px' }, 'Save payment account');
+  save.onclick = () => guarded(save, async () => { await setDoc(P('payInfo/' + payKey()), { text: clean(text.value, 300) }); await audit('update_pay_account'); toast('Saved', 'ok'); });
+  getData('payInfo/' + payKey()).then((d) => { text.value = (d && d.text) || ''; }).catch(() => {});
+  return h('div', { class: 'card' }, field('Your payment account (your players see this in their Wallet)', text), save);
+}
+
+// ---------- owner dashboard: every house side by side ----------
+function ownerBoard() {
+  const box = h('div', { class: 'card', style: 'margin-top:14px' }); const period = select([['today', 'Today'], ['7', 'Last 7 days'], ['30', 'Last 30 days'], ['all', 'All time']], 'today', { style: 'width:auto' });
+  const table = h('div', {}); box.append(h('div', { class: 'row sb' }, h('h2', { style: 'margin:0' }, 'Income ranking'), period), table);
+  Promise.all([qlist('bingoGames'), qlist('bingoRooms'), qlist('users'), agentNames()]).then(([games, rooms, users, names]) => {
+    const rows = roundRows(games, Object.fromEntries(rooms.map((r) => [r.id, r])));
+    const draw = () => {
+      const [a, b] = rangeOf(period.value); const inR = rows.filter((r) => r.at >= a && r.at <= b);
+      const houses = ['', ...Object.keys(names)].map((id) => { const mine = inR.filter((r) => r.agentId === id); return { id, players: users.filter((u) => u.role === 'player' && (u.agentId || '') === id).length, live: rooms.filter((r) => (r.agentId || '') === id && ['active', 'paused'].includes(r.status)).length, ...totals(mine, ''), }; }).sort((x, y) => y.stakes - x.stakes);
+      const all = totals(inR, '');
+      table.replaceChildren(h('div', { class: 'table-wrap' }, h('table', {}, h('thead', {}, h('tr', {}, ['#', 'House', 'Players', 'Live', 'Rounds', 'Stakes', 'Commission', 'Your net'].map((x, i) => h('th', { class: i > 1 ? 'num' : '' }, x)))),
+        h('tbody', {}, houses.map((x, i) => h('tr', {}, h('td', {}, String(i + 1)), h('td', {}, houseName(names, x.id)), [x.players, x.live, x.rounds, x.stakes, x.commission, x.net].map((v) => h('td', { class: 'num' }, fmt(v))))),
+          h('tr', {}, h('td', {}), h('td', {}, h('b', {}, 'All')), [users.filter((u) => u.role === 'player').length, houses.reduce((s, x) => s + x.live, 0), all.rounds, all.stakes, all.commission, all.net].map((v) => h('td', { class: 'num' }, h('b', {}, fmt(v))))))))); };
+    period.onchange = draw; draw();
+  }).catch(fail);
+  return box;
+}
+
+// ---------- erase (owner only). The owner's own account and the settings are never erased. ----------
+const pool = async (items, fn) => { for (let i = 0; i < items.length; i += 20) await Promise.all(items.slice(i, i + 20).map(fn)); };
+async function wipe(path, keep) { const docs = (await qlist(path)).filter((d) => !keep || !keep(d)); await pool(docs, (d) => deleteDoc(P(`${path}/${d.id}`))); return docs.length; }
+async function hasOpenSales() { return (await qlist('bingoRooms')).some((r) => (r.taken || []).length && ['waiting', 'active', 'paused'].includes(r.status)); }
+async function erasePhotos() {
+  const pending = new Set((await qlist('depositRequests', where('status', '==', 'pending'))).map((d) => d.id));
+  const n = await wipe('depositEvidence', (d) => pending.has(d.id));
+  await pool((await qlist('depositRequests')).filter((d) => d.hasEvidence && !pending.has(d.id)), (d) => updateDoc(P('depositRequests/' + d.id), { hasEvidence: false }));
+  return n;
+}
+async function eraseDeposits() { await wipe('depositEvidence'); await wipe('depositRequests'); await wipe('withdrawalRequests'); }
+async function eraseGames() {
+  await pool(await qlist('bingoRooms'), async (r) => { await wipe(`bingoRooms/${r.id}/players`); await wipe(`bingoRooms/${r.id}/cartelas`); });
+  await pool(await qlist('bingoGames'), (g) => wipe(`bingoGames/${g.id}/draws`));
+  for (const c of ['bingoSecrets', 'bingoGames', 'bingoRooms', 'participations', 'claims', 'roomRequests']) await wipe(c);
+}
+async function erasePlayers() {
+  const players = new Set((await qlist('users', where('role', '==', 'player'))).map((u) => u.id));
+  const notTheirs = (d) => !players.has(d.userId);
+  await wipe('depositEvidence', notTheirs);
+  for (const c of ['depositRequests', 'withdrawalRequests', 'transactions', 'notifications', 'participations', 'claims', 'roomRequests']) await wipe(c, notTheirs);
+  await wipe('wallets', (d) => !players.has(d.id)); await wipe('users', (d) => !players.has(d.id));
+}
+async function eraseEverything() {
+  const me = S.user.id;
+  await eraseGames(); await eraseDeposits();
+  for (const c of ['transactions', 'notifications', 'auditLogs', 'agentCodes']) await wipe(c);
+  await wipe('themes', (d) => d.id === 'owner'); await wipe('payInfo', (d) => d.id === 'owner');
+  await wipe('wallets', (d) => d.id === me); await wipe('users', (d) => d.id === me);
+}
+function eraseCard() {
+  const row = (label, what, fn, needsNoSales) => h('button', { class: 'btn danger block', style: 'margin-top:8px', onclick: () => {
+    const word = h('input', { placeholder: 'Type ERASE', autocapitalize: 'characters' }); const ok = h('button', { class: 'btn danger' }, 'Erase');
+    const close = modal(label, h('div', {}, h('p', {}, what + ' This cannot be undone.'), word, h('div', { class: 'row', style: 'justify-content:flex-end;margin-top:12px' }, h('button', { class: 'btn', onclick: () => close() }, 'Cancel'), ok)));
+    ok.onclick = () => guarded(ok, async () => {
+      if (word.value.trim().toUpperCase() !== 'ERASE') throw new Error('Type ERASE to confirm');
+      if (needsNoSales && (await hasOpenSales())) throw new Error('A room has sold cartelas. End and refund it first.');
+      await fn(); await audit('erase', label); close(); toast('Erased', 'ok'); go('settings');
+    });
+  } }, label);
+  return h('div', { class: 'card' }, h('h3', { style: 'margin-top:0' }, '🧹 Erase data'), h('p', { class: 'muted small' }, 'Frees space in Firebase. Your owner account and settings always stay. Download the Finance CSV first if you want a record.'),
+    row('Erase deposit photos', 'Photos of approved and rejected deposits are deleted (pending ones stay).', erasePhotos),
+    row('Erase deposits and withdrawals', 'All deposit and withdrawal requests and photos are deleted. Balances stay.', eraseDeposits),
+    row('Erase games and history', 'All rooms, rounds and game history are deleted, including finance figures. Balances stay.', eraseGames, true),
+    row('Erase all players', 'All players, their balances and records are deleted. Their logins remain in Firebase Authentication until you delete them there.', erasePlayers, true),
+    row('Erase everything', 'Agents, players, games, money records and logs are all deleted.', eraseEverything));
+}
 // ---- boot ----
 applyTheme(THEME);
 renderAuth();
